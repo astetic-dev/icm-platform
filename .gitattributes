@@ -1,0 +1,7 @@
+# Regeleindes vastzetten op LF. Zonder dit checkt Git op Windows CRLF uit, en
+# dan geeft een shellscript op de doelserver "bad interpreter: /bin/sh^M".
+* text=auto eol=lf
+*.sh   text eol=lf
+*.md   text eol=lf
+bin/*  text eol=lf
+LICENSE text eol=lf

@@ -1,0 +1,486 @@
+#!/bin/sh
+# icmctl - beheer van het ICM-platform.
+#
+# Draait als de AANROEPENDE gebruiker. Alles wat de tmux-server van de
+# sessie-eigenaar aanraakt gaat via `sudo -u $ICM_OWNER /srv/icm/bin/icm-join`,
+# want tmux weigert clients met een afwijkende uid. Dat is de enige plek met
+# verhoogde rechten, en daarmee blijft /etc/sudoers.d/icm een enkele regel.
+set -eu
+
+CONF=/srv/icm/etc/icm.conf
+[ -r "$CONF" ] && . "$CONF"
+# Deze defaults gelden alleen als icm.conf ontbreekt; install.sh schrijft daar
+# de echte waarden in. Ze staan er zodat een half-geinstalleerde machine een
+# nette foutmelding geeft in plaats van een leeg pad samen te stellen.
+: "${ICM_ROOT:=/srv/icm}"
+: "${ICM_OWNER:=icm-agent}"
+: "${ICM_PLATFORM:=icm}"
+: "${ICM_HOSTNAME:=$(hostname -f 2>/dev/null || hostname)}"
+: "${ICM_PORT:=22}"
+# Twee host-ingangen in Taurus die naar dezelfde machine wijzen. De gedeelde
+# sessie krijgt de "-shared"-ingang met mux "none": icm-join brengt zijn eigen
+# tmux mee, en een tmux van Taurus eromheen zou nesten.
+: "${ICM_HOST_SHARED:=$ICM_PLATFORM-shared}"
+: "${ICM_HOST_EIGEN:=$ICM_PLATFORM}"
+
+WPROOT="$ICM_ROOT/werkprocessen"
+JOIN="$ICM_ROOT/bin/icm-join"
+
+# Elke werkprocesnaam die hier binnenkomt wordt gevalideerd voordat hij in een
+# pad belandt.
+geldig() {
+  case "${1:-}" in
+    '' | *[!a-z0-9-]* ) return 1 ;;
+    * ) return 0 ;;
+  esac
+}
+
+# Een map IS een werkproces als er een CLAUDE.md in staat. Geen aparte lijst om
+# bij te houden - dat is precies de ICM-stelling.
+werkprocessen() {
+  [ -d "$WPROOT" ] || return 0
+  for d in "$WPROOT"/*; do
+    [ -d "$d" ] || continue
+    [ -f "$d/CLAUDE.md" ] || continue
+    basename "$d"
+  done
+}
+
+# Eerste kopregel uit CLAUDE.md als etiket; valt terug op de mapnaam.
+etiket() {
+  wp="$1"
+  t=$(sed -n 's/^#[[:space:]]*Werkproces:[[:space:]]*//p; s/^#[[:space:]]\{1,\}//p' \
+        "$WPROOT/$wp/CLAUDE.md" 2>/dev/null | head -1)
+  [ -n "$t" ] || t="$wp"
+  # aanhalingstekens en backslashes eruit: dit gaat zo in JSON
+  printf '%s' "$t" | tr -d '"\\' | cut -c1-60
+}
+
+kleur() {
+  # vaste kleur per werkproces, zodat een tab altijd dezelfde tint heeft
+  _naam="$1"
+  _som=$(printf '%s' "$_naam" | cksum | cut -d' ' -f1)
+  set -- "#7c9cff" "#d57aff" "#27750b" "#d30d2b" "#fee020" "#4450ee" "#91ff7a"
+  eval "printf '%s' \"\${$(( _som % 7 + 1 ))}\""
+}
+
+# Alles wat de tmux-server aanraakt moet als de eigenaar draaien. Zijn we dat
+# zelf al (de statusbalk draait binnen de sessie), dan is sudo overbodig - en
+# zonder deze afkorting zou de statusbalk elke paar seconden een sudo doen.
+alsEigenaar() {
+  if [ "$(id -un)" = "$ICM_OWNER" ]; then
+    "$JOIN" "$@"
+  else
+    sudo -u "$ICM_OWNER" "$JOIN" "$@"
+  fi
+}
+
+draait() {
+  alsEigenaar "$1" status 2>/dev/null | head -1
+}
+
+# Leeft dit proces nog?
+#
+# NIET met `kill -0`: de join-processen draaien als het serviceaccount, en
+# `kill -0` vanaf een ander account geeft "permission denied" in plaats van
+# "no such process". Dat las als "weg", waarna de opruiming de aanwezigheid
+# van iedereen wiste zodra iemand anders `who` draaide. /proc kent dat
+# onderscheid niet.
+leeftPid() { [ -d "/proc/$1" ]; }
+
+# Merkbestanden inlezen: zet ROL, WIE en TTY per levend proces op een regel.
+# Dode merkbestanden worden opgeruimd.
+aanwezigen() {
+  _run="$ICM_ROOT/run/$1"
+  for f in "$_run"/stuurt.* "$_run"/kijkt.*; do
+    [ -e "$f" ] || continue
+    _b=$(basename "$f")
+    _rol=${_b%%.*}; _rest=${_b#*.}
+    _wie=${_rest%.*}; _pid=${_rest##*.}
+    if ! leeftPid "$_pid"; then rm -f "$f" 2>/dev/null || true; continue; fi
+    _tty=$(head -1 "$f" 2>/dev/null || echo onbekend)
+    printf '%s %s %s %s\n' "$_rol" "$_wie" "$_pid" "$_tty"
+  done
+}
+
+# Welke tty was het laatst actief? Dat is de persoon die zojuist typte - de
+# dichtstbijzijnde vorm van attributie die een gedeeld venster toelaat.
+laatsteTty() {
+  alsEigenaar "$1" clients 2>/dev/null | sort -k2 -n | tail -1 | cut -d' ' -f1
+}
+
+usage() {
+  cat <<'EOF'
+icmctl <opdracht>
+
+  list                    werkprocessen en hun gedeelde sessie
+  who <werkproces>        wie zit er nu in de gedeelde sessie
+  join <werkproces>       aanhaken en meesturen
+  kijk <werkproces>       aanhaken om mee te kijken (kan niet typen)
+  start|stop|restart <wp> de gedeelde sessie beheren
+  scan                    registry.json opnieuw opbouwen
+  init <werkproces>       hook + /overdracht in een werkproces zetten (root)
+  config [hosts|projects] Taurus-configuratie voor JOU op stdout
+  archive [transcriptpad] transcript in history/raw zetten (voor de hook)
+  doctor                  controleer de opstelling
+EOF
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift || true
+
+case "$cmd" in
+
+list)
+  printf '%-20s %-12s %s\n' WERKPROCES SESSIE ETIKET
+  werkprocessen | while read -r wp; do
+    printf '%-20s %-12s %s\n' "$wp" "$(draait "$wp")" "$(etiket "$wp")"
+  done
+  ;;
+
+who)
+  wp="${1:-}"; geldig "$wp" || { echo "ongeldige of ontbrekende werkprocesnaam" >&2; exit 2; }
+  vorm="${2:-lang}"
+  lijst=$(aanwezigen "$wp")
+  laatst=$(laatsteTty "$wp")
+
+  # Korte vorm: een regel voor de tmux-statusbalk in de sessie zelf, zodat
+  # iedereen in het venster live ziet wie er nog meer zit en wie zojuist typte.
+  if [ "$vorm" = "kort" ]; then
+    [ -n "$lijst" ] || { printf 'niemand'; exit 0; }
+    namen=$(printf '%s\n' "$lijst" | while read -r rol wie pid tty; do
+      [ "$rol" = kijkt ] && printf '%s(kijkt) ' "$wie" || printf '%s ' "$wie"
+    done)
+    wielaatst=$(printf '%s\n' "$lijst" | awk -v t="$laatst" '$4==t {print $2; exit}')
+    printf '%s' "$(printf '%s' "$namen" | sed 's/ *$//')"
+    [ -n "$wielaatst" ] && printf ' | typt: %s' "$wielaatst"
+    exit 0
+  fi
+
+  if [ -z "$lijst" ]; then
+    echo "(niemand aangehaakt)"
+  else
+    printf '%s\n' "$lijst" | while read -r rol wie pid tty; do
+      merk=""
+      [ -n "$laatst" ] && [ "$tty" = "$laatst" ] && merk="  <- typte als laatste"
+      case "$rol" in
+        stuurt) printf '%-14s stuurt mee   %s%s\n' "$wie" "$tty" "$merk" ;;
+        kijkt)  printf '%-14s kijkt mee    %s%s\n' "$wie" "$tty" "$merk" ;;
+      esac
+    done
+  fi
+
+  # Wie er wanneer was, blijft bewaard: het transcript kent maar een stem, dus
+  # dit logboek is de enige plek waar terug te vinden is wie er in de room zat.
+  log="$WPROOT/$wp/history/aanwezigheid.log"
+  if [ -s "$log" ]; then
+    echo
+    echo "laatste mutaties:"
+    tail -5 "$log"
+  fi
+  ;;
+
+join)
+  wp="${1:-}"; geldig "$wp" || { echo "ongeldige of ontbrekende werkprocesnaam" >&2; exit 2; }
+  exec sudo -u "$ICM_OWNER" "$JOIN" "$wp" drive
+  ;;
+
+kijk)
+  wp="${1:-}"; geldig "$wp" || { echo "ongeldige of ontbrekende werkprocesnaam" >&2; exit 2; }
+  exec sudo -u "$ICM_OWNER" "$JOIN" "$wp" observe
+  ;;
+
+start|stop|restart|status)
+  wp="${1:-}"; geldig "$wp" || { echo "ongeldige of ontbrekende werkprocesnaam" >&2; exit 2; }
+  exec sudo -u "$ICM_OWNER" "$JOIN" "$wp" "$cmd"
+  ;;
+
+scan)
+  out="$ICM_ROOT/registry.json"
+  tmp="$out.$$"
+  {
+    printf '{\n  "gegenereerd": "%s",\n  "host": "%s",\n  "werkprocessen": [\n' \
+      "$(date -Is)" "$ICM_HOSTNAME"
+    eerste=1
+    werkprocessen | while read -r wp; do
+      [ "$eerste" = 1 ] || printf ',\n'
+      eerste=0
+      printf '    { "naam": "%s", "etiket": "%s", "pad": "%s", "gedeeldeSessie": "%s-shared", "kleur": "%s" }' \
+        "$wp" "$(etiket "$wp")" "$WPROOT/$wp" "$wp" "$(kleur "$wp")"
+    done
+    printf '\n  ]\n}\n'
+  } > "$tmp"
+  mv "$tmp" "$out"
+  chmod 664 "$out" 2>/dev/null || true
+  echo "registry.json bijgewerkt: $(werkprocessen | wc -l) werkproces(sen)"
+  ;;
+
+config)
+  wie="${SUDO_USER:-$(id -un)}"
+  wat="${1:-alles}"
+  # Pad naar de private sleutel op het WERKSTATION. Laat je hem leeg, dan geeft
+  # Taurus geen -i mee en zoekt ssh zelf een identiteit (~/.ssh/id_* of een
+  # Host-blok in ~/.ssh/config). Staat de sleutel onder een eigen naam, dan
+  # loopt dat op een wachtwoordprompt uit - vandaar dit argument.
+  sleutel="${2:-}"
+  # backslashes verdubbelen: dit gaat zo in JSON
+  sleutel_json=$(printf '%s' "$sleutel" | sed 's/\\/\\\\/g; s/"/\\"/g')
+
+  hosts_json() {
+    cat <<EOF
+[
+  {
+    "id": "$ICM_HOST_EIGEN",
+    "nickname": "$ICM_HOST_EIGEN",
+    "hostname": "$ICM_HOSTNAME",
+    "user": "$wie",
+    "port": $ICM_PORT,
+    "key_path": "$sleutel_json",
+    "default_project": "$WPROOT",
+    "os": "linux",
+    "mux": "tmux",
+    "agent_version": "",
+    "via": ""
+  },
+  {
+    "id": "$ICM_HOST_SHARED",
+    "nickname": "$ICM_HOST_SHARED",
+    "hostname": "$ICM_HOSTNAME",
+    "user": "$wie",
+    "port": $ICM_PORT,
+    "key_path": "$sleutel_json",
+    "default_project": "$WPROOT",
+    "os": "linux",
+    "mux": "none",
+    "agent_version": "",
+    "via": ""
+  }
+]
+EOF
+  }
+
+  projects_json() {
+    printf '[\n'
+    eerste=1
+    werkprocessen | while read -r wp; do
+      lab=$(etiket "$wp"); kl=$(kleur "$wp"); pad="$WPROOT/$wp"
+      [ "$eerste" = 1 ] || printf ',\n'
+      eerste=0
+      # De gedeelde sessie draait op de host met mux "none": icm-join brengt
+      # zijn eigen tmux mee, en een tmux van Taurus eromheen zou nesten.
+      printf '  {\n'
+      printf '    "id": "%s-shared",\n'   "$wp"
+      printf '    "label": "%s (gedeeld)",\n' "$lab"
+      printf '    "path": "%s",\n'        "$pad"
+      printf '    "title": "%s-shared",\n' "$wp"
+      printf '    "task": "",\n'
+      printf '    "accent": "%s",\n'      "$kl"
+      printf '    "mode": "default",\n'
+      printf '    "agent": "claude",\n'
+      printf '    "model": "",\n'
+      printf '    "command": "sudo -u %s %s %s drive",\n' "$ICM_OWNER" "$JOIN" "$wp"
+      printf '    "host_id": "%s"\n'      "$ICM_HOST_SHARED"
+      printf '  },\n'
+      # De eigen sessie: gewone Taurus-tab, eigen account, eigen licentie,
+      # eigen transcript - dezelfde map en dus dezelfde context.
+      printf '  {\n'
+      printf '    "id": "%s",\n'          "$wp"
+      printf '    "label": "%s (eigen)",\n' "$lab"
+      printf '    "path": "%s",\n'        "$pad"
+      printf '    "title": "%s",\n'       "$wp"
+      printf '    "task": "",\n'
+      printf '    "accent": "%s",\n'      "$kl"
+      printf '    "mode": "default",\n'
+      printf '    "agent": "claude",\n'
+      printf '    "model": "",\n'
+      printf '    "command": "",\n'
+      printf '    "host_id": "%s"\n'      "$ICM_HOST_EIGEN"
+      printf '  }'
+    done
+    printf '\n]\n'
+  }
+
+  case "$wat" in
+    hosts)    hosts_json ;;
+    projects) projects_json ;;
+    *)
+      echo "===== hosts.json ====="
+      hosts_json
+      echo
+      echo "===== projects.json ====="
+      projects_json
+      echo
+      echo "Zet deze twee in %APPDATA%\\Taurus\\ en start Taurus opnieuw."
+      ;;
+  esac
+  ;;
+
+archive)
+  # Aangeroepen door de SessionEnd-hook. Die krijgt JSON op stdin en draait in
+  # de werkmap; gemeten payload:
+  #   {"session_id":...,"transcript_path":...,"cwd":...,"hook_event_name":"SessionEnd",...}
+  #
+  # We lezen alleen hook-velden, nooit het transcript zelf: dat formaat is
+  # volgens de documentatie intern aan Claude Code en breekt tussen versies.
+  # Kopieren mag, interpreteren niet.
+  pad="${1:-}"
+  sid=""
+  if [ -z "$pad" ] && [ ! -t 0 ]; then
+    payload=$(cat)
+    pad=$(printf '%s' "$payload" | sed -n 's/.*"transcript_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+    sid=$(printf '%s' "$payload" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)
+  fi
+  [ -n "$pad" ] || { echo "geen transcript_path" >&2; exit 2; }
+  [ -f "$pad" ] || { echo "transcript bestaat niet: $pad" >&2; exit 0; }
+  [ -n "$sid" ] || sid=$(basename "$pad" .jsonl)
+
+  # De hook draait in de werkmap, dus $PWD wijst het werkproces aan.
+  wp=""
+  case "$PWD" in
+    "$WPROOT"/*) wp=$(printf '%s' "${PWD#"$WPROOT"/}" | cut -d/ -f1) ;;
+  esac
+  geldig "$wp" || wp=""
+  [ -n "$wp" ] && [ -d "$WPROOT/$wp" ] || {
+    echo "niet in een werkproces ($PWD) - niets gearchiveerd" >&2; exit 0; }
+
+  # Een vaste bestandsnaam per sessie, geen tijdstempel: SessionEnd vuurt ook
+  # bij /clear en bij elke afsluiting, en een groeiend gesprek zou anders
+  # tientallen bijna identieke kopieen opleveren. Nu staat er per gesprek een
+  # bestand dat altijd de laatste stand heeft.
+  mkdir -p "$WPROOT/$wp/history/raw"
+  doel="$WPROOT/$wp/history/raw/$sid.jsonl"
+  cp "$pad" "$doel.tmp" && mv "$doel.tmp" "$doel"
+  chmod 660 "$doel" 2>/dev/null || true
+  echo "gearchiveerd: $doel"
+  ;;
+
+init)
+  # Beheeractie: zet de hook en het overdracht-hulpmiddel in een werkproces.
+  # Vereist root, want .claude/ moet root-eigendom zijn - zie de opmerking in
+  # het bestand zelf.
+  wp="${1:-}"; geldig "$wp" || { echo "ongeldige of ontbrekende werkprocesnaam" >&2; exit 2; }
+  d="$WPROOT/$wp"
+  [ -d "$d" ] || { echo "onbekend werkproces: $wp" >&2; exit 2; }
+
+  sudo install -d -o root -g icm -m 2775 "$d/.claude" "$d/.claude/skills" "$d/.claude/skills/overdracht"
+  sudo install -d -g icm -m 2770 "$d/history" "$d/history/raw"
+
+  # root-eigendom, niet groepsschrijfbaar: een hook is code die draait als
+  # IEDEREEN die deze map opent. Kon elk groepslid dit bestand aanpassen, dan
+  # kon hij code laten draaien als het serviceaccount en als elke collega.
+  sudo tee "$d/.claude/settings.json" >/dev/null <<'JSON'
+{
+  "cleanupPeriodDays": 3650,
+  "hooks": {
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "/srv/icm/bin/icmctl archive" }
+        ]
+      }
+    ]
+  }
+}
+JSON
+  sudo chown root:icm "$d/.claude/settings.json"
+  sudo chmod 0644 "$d/.claude/settings.json"
+
+  sudo tee "$d/.claude/skills/overdracht/SKILL.md" >/dev/null <<'SKILL'
+---
+name: overdracht
+description: Schrijf een overdrachtsnotitie voor dit werkproces naar history/. Gebruik dit voordat je een werksessie afsluit, of wanneer iemand vraagt om over te dragen, af te ronden of samen te vatten wat er gedaan is.
+---
+
+# Overdracht schrijven
+
+Schrijf een notitie naar `history/JJJJ-MM-DD-<kort-onderwerp>.md` in dit
+werkproces. Bestaat er vandaag al zo'n bestand voor hetzelfde onderwerp, vul
+het dan aan in plaats van een tweede te maken.
+
+Gebruik deze indeling:
+
+```markdown
+# <onderwerp>
+
+Datum: <JJJJ-MM-DD>
+Wie: <wie er aan gewerkt heeft, uit de sessie af te leiden>
+
+## Gedaan
+Wat er concreet veranderd is, met paden. Geen intenties, alleen wat er staat.
+
+## Openstaand
+Wat de volgende persoon moet oppakken, in volgorde van belang.
+
+## Let op
+Valkuilen, aannames, dingen die niet zijn wat ze lijken. Dit is het stuk dat
+iemand een halve dag bespaart.
+```
+
+Schrijf voor iemand die er niet bij was en de map niet kent. Geen transcript,
+wel een verslag: wie het leest moet kunnen doorwerken zonder het gesprek terug
+te lezen.
+
+De ruwe transcripts in `history/raw/` worden automatisch bewaard. Die zijn voor
+naslag, niet om te lezen, en vervangen deze notitie niet.
+SKILL
+  sudo chown -R root:icm "$d/.claude/skills"
+  sudo chmod -R a+rX "$d/.claude/skills"
+
+  echo "werkproces $wp klaar: SessionEnd-hook en /overdracht geinstalleerd"
+  ;;
+
+doctor)
+  fout=0
+  zeg() { printf '%-52s %s\n' "$1" "$2"; }
+  command -v setfacl >/dev/null 2>&1 && zeg "acl geinstalleerd" OK || { zeg "acl geinstalleerd" ONTBREEKT; fout=1; }
+  getent group icm >/dev/null && zeg "groep icm" OK || { zeg "groep icm" ONTBREEKT; fout=1; }
+  id -nG | tr ' ' '\n' | grep -qx icm && zeg "jij zit in groep icm" OK || { zeg "jij zit in groep icm" NEE; fout=1; }
+  [ -x "$JOIN" ] && zeg "icm-join aanwezig" OK || { zeg "icm-join aanwezig" ONTBREEKT; fout=1; }
+  # Het wrapper-script MOET root-eigendom zijn: was het groepsschrijfbaar, dan
+  # kon elk groepslid het herschrijven en zo alles als de eigenaar draaien.
+  if [ -e "$JOIN" ]; then
+    eig=$(stat -c '%U:%a' "$JOIN")
+    case "$eig" in
+      root:755|root:750|root:700) zeg "icm-join eigendom/rechten ($eig)" OK ;;
+      *) zeg "icm-join eigendom/rechten ($eig)" ONVEILIG; fout=1 ;;
+    esac
+  fi
+  if sudo -n -l -u "$ICM_OWNER" "$JOIN" >/dev/null 2>&1; then
+    zeg "sudo naar $ICM_OWNER toegestaan" OK
+  else
+    zeg "sudo naar $ICM_OWNER toegestaan" NEE; fout=1
+  fi
+  n=$(werkprocessen | wc -l); zeg "werkprocessen gevonden" "$n"
+  werkprocessen | while read -r wp; do
+    d="$WPROOT/$wp"
+    [ -d "$d/history" ] || printf '  %-20s history/ ontbreekt\n' "$wp"
+
+    # Zonder de hook wordt er niets gearchiveerd en is de historie stil weg.
+    if [ ! -f "$d/.claude/settings.json" ]; then
+      printf '  %-20s geen SessionEnd-hook - draai: sudo icmctl init %s\n' "$wp" "$wp"
+    else
+      # Een hook is code die draait als iedereen die deze map opent. Alleen
+      # root hoort hem te kunnen wijzigen.
+      e=$(stat -c '%U:%a' "$d/.claude/settings.json")
+      case "$e" in
+        root:644|root:640) ;;
+        *) printf '  %-20s hook-bestand is aanpasbaar door anderen (%s)\n' "$wp" "$e" ;;
+      esac
+    fi
+
+    # Is er gewerkt zonder dat er een overdracht is geschreven? Dat is geen
+    # fout, wel iets wat je wilt weten voordat de volgende persoon binnenkomt.
+    nieuwste_raw=$(ls -t "$d/history/raw"/*.jsonl 2>/dev/null | head -1)
+    nieuwste_md=$(ls -t "$d/history"/*.md 2>/dev/null | head -1)
+    if [ -n "$nieuwste_raw" ]; then
+      if [ -z "$nieuwste_md" ] || [ "$nieuwste_raw" -nt "$nieuwste_md" ]; then
+        printf '  %-20s gewerkt zonder overdrachtsnotitie in history/\n' "$wp"
+      fi
+    fi
+  done
+  [ "$fout" = 0 ] && echo "geen problemen" || echo "er zijn problemen (zie hierboven)"
+  ;;
+
+''|-h|--help|help) usage ;;
+*) echo "onbekende opdracht: $cmd" >&2; usage >&2; exit 2 ;;
+esac

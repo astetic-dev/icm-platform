@@ -1,0 +1,197 @@
+#!/bin/sh
+# icm-join - alles wat als de SESSIE-EIGENAAR moet draaien, achter een deur.
+#
+# WAAROM DIT SCRIPT BESTAAT
+#   tmux weigert een client waarvan de uid afwijkt van de tmux-server. Gemeten
+#   op tmux 3.4: ook met de socket op srw-rw-rw- volgt "access not allowed".
+#   Socketrechten regelen dus niets. Gedeeld werken kan alleen als iedereen
+#   tmux onder DEZELFDE uid draait, en sudo naar de eigenaar is daarvoor de
+#   enige nette route: smal toegestaan, en elke join komt in het sudo-log.
+#
+#   Daarom loopt ALLES wat de tmux-server aanraakt via dit ene script, zodat
+#   /etc/sudoers.d/icm bij een enkele regel blijft.
+#
+# Gebruik:  icm-join <werkproces> [drive|observe|start|stop|restart|status]
+set -eu
+
+CONF=/srv/icm/etc/icm.conf
+[ -r "$CONF" ] && . "$CONF"
+: "${ICM_ROOT:=/srv/icm}"
+: "${ICM_CLAUDE:=claude}"
+
+WP="${1:-}"
+MODUS="${2:-drive}"
+
+if [ -z "$WP" ]; then
+  echo "gebruik: icm-join <werkproces> [drive|observe|start|stop|restart|status]" >&2
+  exit 2
+fi
+
+# Naamvalidatie VOORDAT de naam in een pad belandt. Zonder dit zou een argument
+# als "../../etc" of een naam met een spatie uit de bedoelde mappen breken.
+case "$WP" in
+  '' | *[!a-z0-9-]* )
+    echo "ongeldige werkprocesnaam: $WP" >&2
+    exit 2
+    ;;
+esac
+
+DIR="$ICM_ROOT/werkprocessen/$WP"
+SOCK="$ICM_ROOT/sock/$WP"
+RUN="$ICM_ROOT/run/$WP"
+NAAM="$WP-shared"
+
+[ -d "$DIR" ] || { echo "onbekend werkproces: $WP" >&2; exit 2; }
+[ -f "$DIR/CLAUDE.md" ] || { echo "$WP heeft geen CLAUDE.md en is dus geen werkproces" >&2; exit 2; }
+
+# 002: alles wat hier ontstaat blijft schrijfbaar voor de groep icm.
+umask 002
+
+# Wie is dit ECHT? Iedereen draait straks als de eigenaar, dus tmux zelf kan
+# het niet vertellen: `list-clients -F "#{client_user}"` geeft voor elke client
+# dezelfde naam. sudo weet het wel, en zet het in SUDO_USER.
+WIE="${SUDO_USER:-$(id -un)}"
+
+leeft() { tmux -S "$SOCK" has-session -t "$NAAM" 2>/dev/null; }
+
+start_sessie() {
+  if leeft; then return 0; fi
+  mkdir -p "$RUN"
+  # -A zou ook aanmaken, maar dan kan het onderscheid "nieuw gesprek" versus
+  # "hervat gesprek" niet gemaakt worden. Bestaat er al een transcript onder
+  # deze naam, dan hervatten we dat in plaats van er een tweede naast te zetten.
+  # Is er eerder gewerkt, dan hervatten we het gesprek onder deze naam. Lukt dat
+  # niet - de sessie hoort bij een ander account, of is opgeruimd - dan valt hij
+  # terug op een vers gesprek in plaats van met een leeg venster te eindigen.
+  # De naam is hierboven gevalideerd op [a-z0-9-], dus veilig in een sh -c.
+  if [ -f "$RUN/gestart" ]; then
+    OPDRACHT="$ICM_CLAUDE --resume $NAAM || exec $ICM_CLAUDE -n $NAAM"
+  else
+    OPDRACHT="exec $ICM_CLAUDE -n $NAAM"
+  fi
+  # sh -l: claude staat op ~/.local/bin en dat pad komt alleen uit een
+  # login-shell. Zonder -l eindigt de sessie meteen met "command not found".
+  tmux -S "$SOCK" new-session -d -s "$NAAM" -c "$DIR" sh -l -c "$OPDRACHT"
+  chmod 660 "$SOCK" 2>/dev/null || true
+  # Bij ongelijke venstergroottes wint de KLEINSTE client; anders krijgt de
+  # ander een half getekend scherm.
+  tmux -S "$SOCK" set-option -t "$NAAM" window-size smallest >/dev/null 2>&1 || true
+
+  # Statusbalk: links het werkproces, rechts wie er nu aangehaakt is. Iedereen
+  # in het venster ziet daarmee live wie er meekijkt of meestuurt - iets wat
+  # tmux zelf niet kan tonen, omdat alle clients dezelfde uid hebben.
+  tmux -S "$SOCK" set-option -t "$NAAM" status on            >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -t "$NAAM" status-interval 5    >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -t "$NAAM" status-left  " gedeeld: $NAAM  " >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -t "$NAAM" status-left-length 40 >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -t "$NAAM" status-right \
+      "  in de room: #($ICM_ROOT/bin/icmctl who $WP kort) " >/dev/null 2>&1 || true
+  tmux -S "$SOCK" set-option -t "$NAAM" status-right-length 80 >/dev/null 2>&1 || true
+
+  date -Is > "$RUN/gestart"
+
+  # De workspace-trust-dialoog. Bij de eerste start in een nieuwe map vraagt
+  # Claude Code "is this a project you trust?" en blijft daarop staan. Voor een
+  # platform is dat fataal: de eerste die aanhaakt krijgt een vraag die hij niet
+  # verwacht, en tot die beantwoord is doet de gedeelde sessie niets.
+  #
+  # We beantwoorden hem alleen voor mappen die dit platform zelf beheert (onder
+  # $ICM_ROOT/werkprocessen, met een CLAUDE.md - beide hierboven al afgedwongen).
+  # Zet ICM_AUTOTRUST=0 in icm.conf om het uit te zetten en de vraag zelf te
+  # beantwoorden.
+  if [ "${ICM_AUTOTRUST:-1}" = "1" ]; then
+    n=0
+    while [ $n -lt 15 ]; do
+      if tmux -S "$SOCK" capture-pane -p -t "$NAAM" 2>/dev/null | grep -q "Yes, I trust this folder"; then
+        tmux -S "$SOCK" send-keys -t "$NAAM" "1"
+        tmux -S "$SOCK" send-keys -t "$NAAM" Enter
+        echo "$(date -Is) $WIE trust-dialoog automatisch bevestigd voor $DIR" >> "$RUN/audit.log"
+        break
+      fi
+      n=$((n + 1))
+      sleep 1
+    done
+  fi
+}
+
+case "$MODUS" in
+  status)
+    if leeft; then
+      echo "actief"
+      ppid=$(tmux -S "$SOCK" list-panes -t "$NAAM" -F "#{pane_pid}" | head -1)
+      # NIET op #{pane_current_command} afgaan: hervatten gebeurt met een
+      # fallback (`--resume ... || exec ... -n ...`), dus de agent draait als
+      # kind van die shell en tmux rapporteert "sh". De procesboom klopt wel.
+      proc=$(pgrep -P "$ppid" -l 2>/dev/null | awk '{print $2}' | head -1)
+      [ -n "$proc" ] || proc=$(tmux -S "$SOCK" list-panes -t "$NAAM" -F "#{pane_current_command}" | head -1)
+      printf 'proces=%s clients=%s\n' "$proc" "$(tmux -S "$SOCK" list-clients -t "$NAAM" 2>/dev/null | wc -l)"
+    else
+      echo "niet actief"
+    fi
+    ;;
+
+  start)
+    start_sessie
+    echo "gedeelde sessie $NAAM draait"
+    ;;
+
+  stop)
+    if leeft; then
+      tmux -S "$SOCK" kill-session -t "$NAAM"
+      echo "gedeelde sessie $NAAM gestopt"
+    else
+      echo "gedeelde sessie $NAAM draaide niet"
+    fi
+    ;;
+
+  restart)
+    # Het gesprek overleeft dit: bij de herstart pakt --resume <naam> hem op.
+    if leeft; then tmux -S "$SOCK" kill-session -t "$NAAM"; fi
+    start_sessie
+    echo "gedeelde sessie $NAAM herstart"
+    ;;
+
+  clients)
+    # Voor `icmctl who`: de clientlijst kan alleen opgevraagd worden door de
+    # eigenaar van de tmux-server, dus dat loopt via dit script.
+    leeft || exit 0
+    tmux -S "$SOCK" list-clients -t "$NAAM" -F "#{client_tty} #{client_activity}"
+    ;;
+
+  observe|drive)
+    if [ "$MODUS" = observe ]; then
+      # Een observator maakt de sessie NIET aan: er valt niets te observeren
+      # als er niemand werkt.
+      leeft || { echo "er draait nog geen gedeelde sessie voor $WP" >&2; exit 1; }
+      ROL=kijkt
+    else
+      start_sessie
+      ROL=stuurt
+    fi
+
+    # De merkbestanden zijn de enige bron voor "wie zit erin": tmux kan het
+    # niet vertellen, want alle clients draaien als hetzelfde account. De tty
+    # gaat mee zodat `who` een client uit tmux aan een persoon kan koppelen.
+    #
+    # Alles hieronder is best-effort: een haperende aanwezigheidsregistratie
+    # mag nooit het aanhaken zelf blokkeren.
+    mkdir -p "$RUN" 2>/dev/null || true
+    MIJNTTY=$(tty 2>/dev/null || echo onbekend)
+    MERK="$RUN/$ROL.$WIE.$$"
+    printf '%s\n' "$MIJNTTY" > "$MERK" 2>/dev/null || MERK=""
+    LOG="$DIR/history/aanwezigheid.log"
+    printf '%s  %-12s %s  %s\n' "$(date -Is)" "$WIE" "$ROL aangehaakt" "$MIJNTTY" >> "$LOG" 2>/dev/null || true
+    trap '[ -n "$MERK" ] && rm -f "$MERK"; printf "%s  %-12s %s\n" "$(date -Is)" "$WIE" "losgekoppeld" >> "$LOG" 2>/dev/null || true' EXIT INT TERM
+
+    if [ "$MODUS" = observe ]; then
+      tmux -S "$SOCK" attach-session -r -t "$NAAM"
+    else
+      tmux -S "$SOCK" attach-session -t "$NAAM"
+    fi
+    ;;
+
+  *)
+    echo "onbekende modus: $MODUS" >&2
+    exit 2
+    ;;
+esac
